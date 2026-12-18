@@ -415,7 +415,8 @@ select.sel{height:36px;border-radius:10px;border:1px solid #d8cdba;background:#f
       <div class="panel-sec">
         <h3>악보 정보</h3>
         <p class="hint">《귀멸의 칼날》 삽입곡 <b>카마도 탄지로의 노래(竈門炭治郎のうた)</b> · 작곡 시이나 고 · 원곡 라단조(Dm) 4/4, ♩=76.<br>
-        오른손 멜로디는 공개된 계이름·레터노트 악보(tuneonmusic, flowmusic, notationsworld)를 대조해 정리했고, 왼손 반주는 원곡 코드 진행(Dm–C–B♭ 계열, 카논 진행, 후렴 F)을 바탕으로 초보자용으로 편곡했습니다. 개인 연습용으로만 사용해 주세요.</p>
+        오른손 멜로디는 공개된 계이름·레터노트 악보(tuneonmusic, flowmusic, notationsworld)를 대조해 정리했고, 왼손 반주는 원곡 코드 진행(Dm–C–B♭ 계열, 카논 진행, 후렴 F)을 바탕으로 초보자용으로 편곡했습니다. 개인 연습용으로만 사용해 주세요.<br>
+        피아노 소리: <b>Salamander Grand Piano V3</b> (Alexander Holm, CC BY 3.0) 실제 그랜드 피아노 샘플을 단3도 간격으로 사용합니다.</p>
       </div>
     </div>
   </div>
@@ -1059,17 +1060,27 @@ function buildKeyboard() {
     const midi = +el.getAttribute('data-midi');
     keyEls.set(midi, el);
     el.addEventListener('pointerdown', ev => { ev.preventDefault(); pressKey(midi, el); });
-    el.addEventListener('pointerup', ev => { el.classList.remove('down'); });
-    el.addEventListener('pointercancel', () => el.classList.remove('down'));
-    el.addEventListener('pointerleave', () => el.classList.remove('down'));
+    el.addEventListener('pointerup', ev => { el.classList.remove('down'); releaseKey(midi); });
+    el.addEventListener('pointercancel', () => { el.classList.remove('down'); releaseKey(midi); });
+    el.addEventListener('pointerleave', () => { el.classList.remove('down'); releaseKey(midi); });
     el.addEventListener('contextmenu', ev => ev.preventDefault());
   });
 }
 
 let keyFlashTimers = new Map();
+const keyVoices = new Map();
+function releaseKey(midi) {
+  const v = keyVoices.get(midi);
+  if (!v) return;
+  keyVoices.delete(midi);
+  try { v.release(); } catch (e) {}
+}
 function pressKey(midi, el) {
   initAudio(); if (ac && ac.state === 'suspended') ac.resume();
-  playPiano(midi, 0.9, 0.9);
+  const prev = keyVoices.get(midi);
+  if (prev) { keyVoices.delete(midi); try { prev.release(0.05); } catch (e) {} }
+  const v = playPiano(midi, 0.9, 0.9, 0, { hold: true });
+  if (v) keyVoices.set(midi, v);
   const k = keyEls.get(midi) || el;
   if (k) {
     k.classList.add('down', 'hit');
@@ -1338,9 +1349,122 @@ function completeSong(reason) {
 function hideDone() { doneOverlay.hidden = true; }
 
 /* =====================================================================
-   audio: piano synth + metronome
+   audio: Salamander grand piano samples (+ synth fallback) & metronome
    ===================================================================== */
 let ac = null, masterOut = null, pianoWave = null;
+let pianoBus = null;
+
+// 실제 어쿠스틱 그랜드 피아노 음원: Salamander Grand Piano V3 (Alexander Holm, CC BY 3.0)
+// 단3도 간격으로 녹음된 18개 샘플을 쓰고, 각 건반(B1~E6)은 가장 가까운 샘플을
+// playbackRate로 정확한 음높이까지 옮겨 재생한다. gain은 샘플별 음량 보정값.
+const SAMPLE_BASE = 'samples/';
+const PIANO_SAMPLES = [
+  { name: 'c2',  midi: 36, gain: 0.80 },
+  { name: 'ds2', midi: 39, gain: 0.63 },
+  { name: 'fs2', midi: 42, gain: 0.55 },
+  { name: 'a2',  midi: 45, gain: 0.77 },
+  { name: 'c3',  midi: 48, gain: 0.80 },
+  { name: 'ds3', midi: 51, gain: 0.75 },
+  { name: 'fs3', midi: 54, gain: 0.92 },
+  { name: 'a3',  midi: 57, gain: 1.05 },
+  { name: 'c4',  midi: 60, gain: 0.81 },
+  { name: 'ds4', midi: 63, gain: 1.08 },
+  { name: 'fs4', midi: 66, gain: 1.03 },
+  { name: 'a4',  midi: 69, gain: 1.02 },
+  { name: 'c5',  midi: 72, gain: 1.12 },
+  { name: 'ds5', midi: 75, gain: 1.29 },
+  { name: 'fs5', midi: 78, gain: 1.10 },
+  { name: 'a5',  midi: 81, gain: 1.50 },
+  { name: 'c6',  midi: 84, gain: 1.60 },
+  { name: 'ds6', midi: 87, gain: 1.36 }
+];
+const pianoBank = { buffers: new Map(), loading: null, loaded: 0, failed: 0, ready: false, done: false, error: '' };
+const voiceStats = { sample: 0, synth: 0 };
+const voices = new Set();
+const MAX_VOICES = 30;
+let decodeCtx = null;
+
+function getDecodeContext() {
+  if (ac) return ac;
+  if (!decodeCtx) {
+    const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (OC) { try { decodeCtx = new OC(1, 1, 44100); } catch (e) { decodeCtx = null; } }
+  }
+  if (!decodeCtx) decodeCtx = initAudio();
+  return decodeCtx;
+}
+function decodeAudioBuffer(ctx, raw) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ok = b => { if (!settled) { settled = true; resolve(b); } };
+    const bad = e => { if (!settled) { settled = true; reject(e || new Error('decode failed')); } };
+    try {
+      const p = ctx.decodeAudioData(raw, ok, bad);
+      if (p && typeof p.then === 'function') p.then(ok, bad);
+    } catch (e) { bad(e); }
+  });
+}
+function loadPianoSamples() {
+  if (pianoBank.loading) return pianoBank.loading;
+  pianoBank.loading = (async () => {
+    const dec = getDecodeContext();
+    if (!dec || typeof dec.decodeAudioData !== 'function') {
+      pianoBank.error = 'no audio context'; pianoBank.loading = null; return false;
+    }
+    await Promise.all(PIANO_SAMPLES.map(async s => {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          if (attempt) await new Promise(r => setTimeout(r, 350 + Math.random() * 400));
+          const res = await fetch(SAMPLE_BASE + s.name + '.mp3');
+          if (!res.ok) throw new Error('HTTP ' + res.status + ' (' + s.name + ')');
+          const raw = await res.arrayBuffer();
+          const buf = await decodeAudioBuffer(dec, raw);
+          if (!buf || !buf.length) throw new Error('empty buffer (' + s.name + ')');
+          pianoBank.buffers.set(s.midi, buf);
+          pianoBank.loaded = pianoBank.buffers.size;
+          return;
+        } catch (err) { lastErr = err; }
+      }
+      pianoBank.failed++;
+      pianoBank.error = (lastErr && lastErr.message) || String(lastErr);
+    }));
+    pianoBank.ready = pianoBank.buffers.size >= 6;
+    pianoBank.done = true;
+    return pianoBank.ready;
+  })();
+  return pianoBank.loading;
+}
+function ensurePianoSamples() {
+  if (pianoBank.done) return;
+  loadPianoSamples();
+}
+// 은은한 홀/룸 리버브용 임펄스 응답(스테레오, 3초): 초기 반사 + 점점 어두워지는 잔향
+function makeHallIR(a) {
+  const sr = a.sampleRate;
+  const dur = 3.0;
+  const n = Math.floor(sr * dur);
+  const buf = a.createBuffer(2, n, sr);
+  let seed = 0x5a17c0de;
+  const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) | 0; return ((seed >>> 0) / 4294967296) * 2 - 1; };
+  const er = [[0.009, 0.55], [0.017, 0.44], [0.027, 0.36], [0.039, 0.28], [0.053, 0.22], [0.071, 0.16]];
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    for (const [tt, gg] of er) {
+      const i = Math.floor((tt + (c ? 0.0017 : 0)) * sr);
+      if (i < n) d[i] += gg * (c ? -1 : 1);
+    }
+    let lp = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const k = 0.10 + 0.42 * Math.exp(-t * 2.6);
+      lp += k * (rand() - lp);
+      const env = Math.exp(-t / 0.46) * (1 - Math.exp(-t * 260));
+      d[i] += lp * env * 0.85;
+    }
+  }
+  return buf;
+}
 function initAudio() {
   if (ac) return ac;
   try {
@@ -1351,6 +1475,17 @@ function initAudio() {
     const comp = ac.createDynamicsCompressor();
     try { comp.threshold.value = -16; comp.knee.value = 16; comp.ratio.value = 5; comp.attack.value = 0.004; comp.release.value = 0.22; } catch (e) {}
     masterOut.connect(comp); comp.connect(ac.destination);
+    pianoBus = ac.createGain(); pianoBus.gain.value = 1;
+    pianoBus.connect(masterOut);
+    try {
+      const conv = ac.createConvolver();
+      conv.normalize = true;
+      conv.buffer = makeHallIR(ac);
+      const wetLp = ac.createBiquadFilter();
+      wetLp.type = 'lowpass'; wetLp.frequency.value = 4800; wetLp.Q.value = 0.4;
+      const wet = ac.createGain(); wet.gain.value = 0.22;
+      pianoBus.connect(conv); conv.connect(wetLp); wetLp.connect(wet); wet.connect(masterOut);
+    } catch (e) {}
     const n = 20, real = new Float32Array(n), imag = new Float32Array(n);
     const amps = [0, 1, 0.62, 0.38, 0.25, 0.16, 0.11, 0.075, 0.05, 0.035, 0.024, 0.017, 0.012, 0.009, 0.006, 0.004, 0.003, 0.002, 0.0015, 0.001];
     for (let i = 1; i < n; i++) imag[i] = amps[i] || 0;
@@ -1359,9 +1494,90 @@ function initAudio() {
   return ac;
 }
 function beatSec() { return 60 / BPM; }
-function playPiano(midi, durBeats, vel, when) {
-  const a = initAudio(); if (!a) return;
+function nearestPianoSample(midi) {
+  let best = null, bestD = 1e9;
+  for (const s of PIANO_SAMPLES) {
+    if (!pianoBank.buffers.has(s.midi)) continue;
+    const d = Math.abs(s.midi - midi);
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  return best;
+}
+function trimVoices(keep) {
+  if (voices.size <= MAX_VOICES) return;
+  let oldest = null;
+  for (const v of voices) if (v !== keep && (!oldest || v.t0 < oldest.t0)) oldest = v;
+  if (oldest) oldest.release(0.06);
+}
+function playPiano(midi, durBeats, vel, when, opts) {
+  const a = initAudio(); if (!a) return null;
   if (a.state === 'suspended') { try { a.resume(); } catch (e) {} }
+  if (!pianoBank.done) ensurePianoSamples();
+  let v = null;
+  if (pianoBank.buffers.size) v = playPianoSample(midi, durBeats, vel, when, opts);
+  if (v) { voiceStats.sample++; return v; }
+  v = playPianoSynth(midi, durBeats, vel, when, opts);
+  if (v) voiceStats.synth++;
+  return v;
+}
+// 실제 피아노 샘플 재생: playbackRate로 피치 이동, 벨로시티로 음량·밝기 조절, 릴리즈 엔벨로프
+function playPianoSample(midi, durBeats, vel, when, opts) {
+  const a = ac; if (!a) return null;
+  const s = nearestPianoSample(midi); if (!s) return null;
+  const buf = pianoBank.buffers.get(s.midi); if (!buf) return null;
+  const hold = !!(opts && opts.hold);
+  const t = a.currentTime + Math.max(0, when || 0) + 0.004;
+  const rate = Math.pow(2, (midi - s.midi) / 12) * (opts && opts.detune ? opts.detune : 1);
+  const velN = clamp(vel === undefined ? 0.8 : vel, 0.05, 1.1);
+  // 오른손(센 벨로시티)은 선명하게, 왼손(약한 벨로시티)은 부드럽게 — 음량과 고음역 필터를 함께 조절
+  const amp = s.gain * 0.66 * Math.pow(velN, 1.15);
+  const src = a.createBufferSource();
+  src.buffer = buf;
+  src.playbackRate.value = rate;
+  const lp = a.createBiquadFilter();
+  lp.type = 'lowpass'; lp.Q.value = 0.3;
+  lp.frequency.value = clamp(900 + 11000 * Math.pow(velN, 1.8), 800, 16000);
+  const g = a.createGain();
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(amp, t + 0.002);
+  src.connect(lp); lp.connect(g); g.connect(pianoBus || masterOut);
+  const bufDur = buf.duration / rate;
+  const durSec = Math.max(0.18, (durBeats || 1) * beatSec() / state.speed);
+  const releaseAt = hold ? Infinity : Math.min(t + durSec, t + bufDur - 0.05);
+  if (!hold && releaseAt > t + 0.02) {
+    try { g.gain.setTargetAtTime(0.0001, releaseAt, 0.11); } catch (e) {}
+  }
+  const voice = {
+    kind: 'sample', midi, t0: t, src, released: false,
+    release(tc) {
+      if (voice.released) return;
+      voice.released = true;
+      const tau = Math.max(0.04, tc || 0.11);
+      const rt = Math.max(a.currentTime + 0.006, t + 0.12);
+      if (rt >= releaseAt - 0.005) return;   // 이미 자연 릴리즈 중이면 그대로 둔다
+      try {
+        g.gain.cancelScheduledValues(rt);
+        g.gain.setValueAtTime(amp, rt);
+        g.gain.setTargetAtTime(0.0001, rt, tau);
+      } catch (e) {}
+      try { src.stop(Math.min(rt + tau * 8 + 0.08, t + bufDur + 0.02)); } catch (e) {}
+    }
+  };
+  if (hold) setTimeout(() => voice.release(0.12), 14000);
+  else { try { src.stop(Math.min(t + bufDur, releaseAt + 1.25)); } catch (e) {} }
+  voices.add(voice);
+  trimVoices(voice);
+  src.onended = () => {
+    voices.delete(voice);
+    try { src.disconnect(); lp.disconnect(); g.disconnect(); } catch (e) {}
+  };
+  src.start(t);
+  return voice;
+}
+// 폴백: 샘플 로딩 전이거나 실패했을 때 쓰는 기존 합성 피아노
+function playPianoSynth(midi, durBeats, vel, when, opts) {
+  const a = initAudio(); if (!a) return null;
+  const hold = !!(opts && opts.hold);
   const t = a.currentTime + (when || 0) + 0.005;
   const f = 440 * Math.pow(2, (midi - 69) / 12);
   const durSec = Math.max(0.18, (durBeats || 1) * beatSec() / state.speed);
@@ -1377,18 +1593,42 @@ function playPiano(midi, durBeats, vel, when) {
   const o3 = a.createOscillator(); o3.type = 'sine'; o3.frequency.value = f * 2.001; o3.detune.value = -4;
   const g3 = a.createGain(); g3.gain.value = 0.08;
   o1.connect(filter); o2.connect(g2); g2.connect(filter); o3.connect(g3); g3.connect(filter);
-  filter.connect(g); g.connect(masterOut);
+  filter.connect(g); g.connect(pianoBus || masterOut);
   const peak = 0.19 * (vel || 0.8);
-  const rel = Math.min(2.6, Math.max(0.4, durSec * 1.35 + 0.35));
   g.gain.setValueAtTime(0, t);
   g.gain.linearRampToValueAtTime(peak, t + 0.007);
   g.gain.exponentialRampToValueAtTime(peak * 0.42, t + 0.14);
   g.gain.exponentialRampToValueAtTime(peak * 0.16, t + 0.45);
-  g.gain.exponentialRampToValueAtTime(0.0006, t + 0.5 + rel);
+  let stopT;
+  if (hold) {
+    g.gain.exponentialRampToValueAtTime(peak * 0.05, t + 4.0);
+    stopT = t + 4.05;
+  } else {
+    const rel = Math.min(2.6, Math.max(0.4, durSec * 1.35 + 0.35));
+    g.gain.exponentialRampToValueAtTime(0.0006, t + 0.5 + rel);
+    stopT = t + 0.55 + rel;
+  }
   o1.start(t); o2.start(t); o3.start(t);
-  const stopT = t + 0.55 + rel;
-  o1.stop(stopT); o2.stop(stopT); o3.stop(stopT);
-  o1.onended = () => { try { g.disconnect(); filter.disconnect(); g2.disconnect(); g3.disconnect(); } catch (e) {} };
+  const voice = {
+    kind: 'synth', midi, t0: t, released: false,
+    release(tc) {
+      if (voice.released) return;
+      voice.released = true;
+      const rt = Math.max(a.currentTime + 0.006, t + 0.1);
+      try {
+        if (g.gain.cancelAndHoldAtTime) g.gain.cancelAndHoldAtTime(rt);
+        else { const val = g.gain.value; g.gain.cancelScheduledValues(rt); g.gain.setValueAtTime(val, rt); }
+        g.gain.setTargetAtTime(0.0001, rt, Math.max(0.04, tc || 0.09));
+      } catch (e) {}
+      try { o1.stop(rt + 0.7); o2.stop(rt + 0.7); o3.stop(rt + 0.7); } catch (e) {}
+    }
+  };
+  try { o1.stop(stopT); o2.stop(stopT); o3.stop(stopT); } catch (e) {}
+  if (hold) setTimeout(() => voice.release(0.1), 14000);
+  voices.add(voice);
+  trimVoices(voice);
+  o1.onended = () => { voices.delete(voice); try { g.disconnect(); filter.disconnect(); g2.disconnect(); g3.disconnect(); } catch (e) {} };
+  return voice;
 }
 function clickMetro(accent) {
   const a = initAudio(); if (!a) return;
@@ -2011,8 +2251,9 @@ function bindUI() {
   });
   window.addEventListener('keyup', ev => {
     const m = KEYMAP[ev.code];
-    if (m !== undefined) { const k = keyEls.get(m); if (k) k.classList.remove('down'); }
+    if (m !== undefined) { const k = keyEls.get(m); if (k) k.classList.remove('down'); releaseKey(m); }
   });
+  window.addEventListener('blur', () => { for (const m of Array.from(keyVoices.keys())) releaseKey(m); });
 }
 
 /* =====================================================================
@@ -2059,6 +2300,8 @@ function init() {
   scrollKeyboardToStep();
   lastNow = performance.now();
   requestAnimationFrame(masterTick);
+  // 실제 그랜드 피아노 샘플을 페이지 로드와 동시에 미리 받아 디코딩 (실패/로딩 중엔 합성음 폴백)
+  try { loadPianoSamples(); } catch (e) {}
   setTimeout(() => {
     showFeedback('🎹 피아노를 치거나 화면 건반을 눌러 보세요! 마이크를 켜면 실제 피아노 소리를 들어요.', 'info', 4200);
   }, 500);
@@ -2072,7 +2315,11 @@ window.__tp = {
   renderSheet, buildKeyboard, layoutAndRender, updateTransportUI,
   xOfBeat: (b) => xOfBeat(b), freqToMidi, spell, parsePitch, solOf, dispMidi,
   get noteEls() { return noteEls; }, get keyEls() { return keyEls; },
-  get sheetWrap() { return sheetWrap; }, get cursorX() { return cursorX; }
+  get sheetWrap() { return sheetWrap; }, get cursorX() { return cursorX; },
+  loadPianoSamples, releaseKey, playPianoSample, playPianoSynth, PIANO_SAMPLES,
+  get ac() { return ac; }, get reverbBus() { return pianoBus; }, get masterOut() { return masterOut; },
+  get pianoBank() { return { loaded: pianoBank.loaded, failed: pianoBank.failed, ready: pianoBank.ready, done: pianoBank.done, error: pianoBank.error, midis: Array.from(pianoBank.buffers.keys()) }; },
+  get voiceStats() { return voiceStats; }, get activeVoices() { return voices.size; }
 };
 </script>
 </body>

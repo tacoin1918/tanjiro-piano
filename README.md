@@ -3,8 +3,8 @@
 《귀멸의 칼날》 삽입곡 **카마도 탄지로의 노래(竈門炭治郎のうた)** 를 실제 피아노로 연습하기 위한 모바일 피아노 연습 웹앱입니다.
 피아노키위즈(PianoKiwis)처럼 **가로로 긴 대보표 악보 + 고정 플레이헤드**, **마이크 음정 인식 기다림 모드**, **하단 가상 건반**으로 동작합니다.
 
-- 배포 파일: [`index.html`](index.html) — 외부 CDN·네트워크 의존 없는 단일 파일
-- 공개 주소(예정): https://tacoin1918.github.io/tanjiro-piano/
+- 배포 파일: [`index.html`](index.html) + [`samples/`](samples/) (실제 그랜드 피아노 샘플 18개, 약 2.1MB) — 외부 CDN 의존 없음
+- 공개 주소: https://tacoin1918.github.io/tanjiro-piano/
 
 ## 주요 기능
 
@@ -12,7 +12,8 @@
 - **양손 편곡**: 오른손 멜로디 + 왼손 분산화음/화음 반주 (인트로 → 1절 → 1절 반복 → 간주 → 후렴 전 → 후렴 → 아웃트로, 38마디 ♩=76 약 2분)
 - **마이크 실시간 음정 인식**: `getUserMedia` + Web Audio API, YIN(차분함수·누적평균정규화) + 포물선 보간 + 배음 기반 옥타브 오차 보정. 옥타브 허용/보정, 감도 설정 가능
 - **기다림 모드(Wait Mode)**: 현재 음을 맞히면 부드럽게 다음 음으로 스크롤, 틀리면 그 자리에서 대기. 틀린 음 안내 표시
-- **연속 듣기(가이드)**: Web Audio 합성 피아노 음색으로 멜로디+반주 재생, 속도 0.5x / 0.75x / 1.0x, 메트로놈
+- **실제 그랜드 피아노 소리**: Salamander Grand Piano V3 어쿠스틱 그랜드 피아노를 단3도 간격으로 녹음한 샘플 18개(`samples/*.mp3`)를 페이지 로드와 동시에 내려받아 `AudioContext.decodeAudioData`로 디코딩. `AudioBufferSourceNode.playbackRate`로 B1~E6 모든 건반을 정확한 음높이로 재생(최대 ±1.5반음 이동). 벨로시티에 따라 음량·밝기를 조절해 오른손 멜로디는 선명하게, 왼손 반주는 부드럽게 들리며, 건반을 떼거나 다음 음으로 넘어갈 때 자연스러운 릴리즈(댐퍼 페이드)가 걸림. `ConvolverNode` + 직접 생성한 3초 스테레오 임펄스 응답으로 은은한 홀 리버브 추가. 샘플 로딩 전이거나 실패하면 기존 Web Audio 합성 피아노로 자동 폴백
+- **연속 듣기(가이드)**: 실제 그랜드 피아노 샘플로 멜로디+반주 재생, 속도 0.5x / 0.75x / 1.0x, 메트로놈
 - **구간 반복·마디 이동**: 시작/끝 마디 지정, 현재 마디부터 2마디·4마디 반복, 후렴 전체 반복, 마디로 이동
 - **손 분리**: 오른손 멜로디만 인식 / 양손 인식(동시에 칠 음 모두), 양손 모드에서 왼손 계이름 표시
 - **조 옮기기**: 쉬운 키(다장조 계이름, 검은 건반 거의 없음, A단조) / 원키(라단조, 시♭)
@@ -30,12 +31,13 @@
 
 - 오른손 멜로디: 공개된 계이름·레터노트 악보(tuneonmusic, flowmusic, notationsworld)를 대조해 정리
 - 왼손 반주·코드: 원곡 코드 진행(Dm–C–B♭ 순차 하강, 카논 진행, 후렴 F 중심)을 바탕으로 초보자용으로 편곡
-- 원곡: 竈門炭治郎のうた (작곡 시이나 고) — 개인 연습용
+- 원곡: 竈門炭治郎のうた (작사·작곡 시이나 고) — 개인 연습용
+- 피아노 음원: **Salamander Grand Piano V3** — Alexander Holm, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), 원본 <https://github.com/sfzinstruments/SalamanderGrandPiano> (v8 레이어를 44.1kHz 스테레오 128kbps MP3로 트림·페이드·인코딩)
 - 글리프: 자리표(outline)는 Openclipart 공개도메인(CC0) 도안을 사용
 
 ## 배포
 
-GitHub Pages(`main` 브랜치 루트)로 배포합니다.
+GitHub Pages(`main` 브랜치 루트)로 배포합니다. `index.html`과 `samples/` 폴더를 함께 커밋해야 실제 피아노 소리가 납니다.
 
 ```
 gh repo create tanjiro-piano --public --source=. --remote=origin --push
