@@ -341,7 +341,7 @@ select.sel{height:36px;border-radius:10px;border:1px solid #d8cdba;background:#f
           <button type="button" data-hand="rh" class="on">오른손</button><button type="button" data-hand="both">양손</button>
         </div>
         <div class="seg" id="keySeg" role="group" aria-label="조 옮기기">
-          <button type="button" data-key="easy" class="on">쉬운 키</button><button type="button" data-key="orig">원키</button>
+          <button type="button" data-key="easy">쉬운 키</button><button type="button" data-key="orig" class="on">원키</button>
         </div>
         <button id="metroBtn" class="btn toggle" type="button" aria-pressed="false" title="박자에 맞춰 딸깍 소리를 내요">🥁 메트로놈</button>
       </div>
@@ -518,7 +518,7 @@ function loadPref(k, def) { try { const v = localStorage.getItem(PREF + k); retu
 function savePref(k, v) { try { localStorage.setItem(PREF + k, String(v)); } catch (e) {} }
 
 const state = {
-  keyMode: loadPref('key', 'easy') === 'orig' ? 'orig' : 'easy',
+  keyMode: loadPref('key_v2', 'orig') === 'easy' ? 'easy' : 'orig',
   showSolfege: loadPref('solfege', '1') !== '0',
   speed: (() => { const v = parseFloat(loadPref('speed', '1')); return [0.5, 0.75, 1].includes(v) ? v : 1; })(),
   waitMode: loadPref('wait', '1') !== '0',
@@ -1381,7 +1381,8 @@ const PIANO_SAMPLES = [
 const pianoBank = { buffers: new Map(), loading: null, loaded: 0, failed: 0, ready: false, done: false, error: '' };
 const voiceStats = { sample: 0, synth: 0 };
 const voices = new Set();
-const MAX_VOICES = 30;
+const MAX_VOICES = 48;
+const SAMPLE_REL_TAU = 0.32;   // 피아노 댐퍼/서스테인 릴리즈 시정수(초)
 let decodeCtx = null;
 
 function getDecodeContext() {
@@ -1439,28 +1440,34 @@ function ensurePianoSamples() {
   if (pianoBank.done) return;
   loadPianoSamples();
 }
-// 은은한 홀/룸 리버브용 임펄스 응답(스테레오, 3초): 초기 반사 + 점점 어두워지는 잔향
+// 은은한 콘서트홀 리버브용 임펄스 응답(스테레오, 3.2초): 16ms 프리딜레이 + 부드러운 초기 반사 + 점점 어두워지는 꼬리
 function makeHallIR(a) {
   const sr = a.sampleRate;
-  const dur = 3.0;
+  const dur = 3.2;
   const n = Math.floor(sr * dur);
   const buf = a.createBuffer(2, n, sr);
+  const pre = 0.016;   // 16ms 프리딜레이: 원음과 잔향을 분리해 공간감을 살린다
   let seed = 0x5a17c0de;
   const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) | 0; return ((seed >>> 0) / 4294967296) * 2 - 1; };
-  const er = [[0.009, 0.55], [0.017, 0.44], [0.027, 0.36], [0.039, 0.28], [0.053, 0.22], [0.071, 0.16]];
+  // 프리딜레이 뒤에 도착하는 은은한 초기 반사음
+  const er = [[0.011, 0.24], [0.027, 0.18], [0.045, 0.13], [0.069, 0.09], [0.095, 0.065], [0.129, 0.045]];
   for (let c = 0; c < 2; c++) {
     const d = buf.getChannelData(c);
+    const off = c ? 0.0019 : 0;
     for (const [tt, gg] of er) {
-      const i = Math.floor((tt + (c ? 0.0017 : 0)) * sr);
+      const i = Math.floor((pre + tt + off) * sr);
       if (i < n) d[i] += gg * (c ? -1 : 1);
     }
-    let lp = 0;
+    let lp = 0, lp2 = 0;
     for (let i = 0; i < n; i++) {
       const t = i / sr;
-      const k = 0.10 + 0.42 * Math.exp(-t * 2.6);
+      if (t < pre) continue;
+      const tt = t - pre;
+      const k = 0.045 + 0.30 * Math.exp(-tt * 2.2);
       lp += k * (rand() - lp);
-      const env = Math.exp(-t / 0.46) * (1 - Math.exp(-t * 260));
-      d[i] += lp * env * 0.85;
+      lp2 += k * (lp - lp2);   // 2겹 저역 통과로 거친 잔향을 부드럽게
+      const env = Math.exp(-tt / 0.58) * (1 - Math.exp(-tt * 160));
+      d[i] += lp2 * env * 0.62;
     }
   }
   return buf;
@@ -1473,18 +1480,26 @@ function initAudio() {
     ac = new AC();
     masterOut = ac.createGain(); masterOut.gain.value = 0.85;
     const comp = ac.createDynamicsCompressor();
-    try { comp.threshold.value = -16; comp.knee.value = 16; comp.ratio.value = 5; comp.attack.value = 0.004; comp.release.value = 0.22; } catch (e) {}
+    try { comp.threshold.value = -10; comp.knee.value = 18; comp.ratio.value = 2.4; comp.attack.value = 0.006; comp.release.value = 0.25; } catch (e) {}
     masterOut.connect(comp); comp.connect(ac.destination);
     pianoBus = ac.createGain(); pianoBus.gain.value = 1;
-    pianoBus.connect(masterOut);
+    // 따뜻한 콘서트 그랜드 EQ: 저역을 살짝 올리고 중고역·초고역을 다듬는다
+    let pianoOut = pianoBus;
+    try {
+      const low = ac.createBiquadFilter(); low.type = 'lowshelf'; low.frequency.value = 220; low.gain.value = 2.5;
+      const mid = ac.createBiquadFilter(); mid.type = 'peaking'; mid.frequency.value = 2600; mid.Q.value = 0.8; mid.gain.value = 1.5;
+      const high = ac.createBiquadFilter(); high.type = 'highshelf'; high.frequency.value = 7500; high.gain.value = 1.5;
+      pianoBus.connect(low); low.connect(mid); mid.connect(high); pianoOut = high;
+    } catch (e) { pianoOut = pianoBus; }
+    pianoOut.connect(masterOut);
     try {
       const conv = ac.createConvolver();
       conv.normalize = true;
       conv.buffer = makeHallIR(ac);
       const wetLp = ac.createBiquadFilter();
-      wetLp.type = 'lowpass'; wetLp.frequency.value = 4800; wetLp.Q.value = 0.4;
-      const wet = ac.createGain(); wet.gain.value = 0.22;
-      pianoBus.connect(conv); conv.connect(wetLp); wetLp.connect(wet); wet.connect(masterOut);
+      wetLp.type = 'lowpass'; wetLp.frequency.value = 3800; wetLp.Q.value = 0.35;
+      const wet = ac.createGain(); wet.gain.value = 0.28;
+      pianoOut.connect(conv); conv.connect(wetLp); wetLp.connect(wet); wet.connect(masterOut);
     } catch (e) {}
     const n = 20, real = new Float32Array(n), imag = new Float32Array(n);
     const amps = [0, 1, 0.62, 0.38, 0.25, 0.16, 0.11, 0.075, 0.05, 0.035, 0.024, 0.017, 0.012, 0.009, 0.006, 0.004, 0.003, 0.002, 0.0015, 0.001];
@@ -1506,7 +1521,9 @@ function nearestPianoSample(midi) {
 function trimVoices(keep) {
   if (voices.size <= MAX_VOICES) return;
   let oldest = null;
-  for (const v of voices) if (v !== keep && (!oldest || v.t0 < oldest.t0)) oldest = v;
+  // 이미 릴리즈 중인 음은 곧 끝나므로 건너뛰고, 아직 울리고 있는 가장 오래된 음을 먼저 정리한다
+  for (const v of voices) if (v !== keep && !v.released && (!oldest || v.t0 < oldest.t0)) oldest = v;
+  if (!oldest) for (const v of voices) if (v !== keep && (!oldest || v.t0 < oldest.t0)) oldest = v;
   if (oldest) oldest.release(0.06);
 }
 function playPiano(midi, durBeats, vel, when, opts) {
@@ -1540,36 +1557,50 @@ function playPianoSample(midi, durBeats, vel, when, opts) {
   const g = a.createGain();
   g.gain.setValueAtTime(0, t);
   g.gain.linearRampToValueAtTime(amp, t + 0.002);
-  src.connect(lp); lp.connect(g); g.connect(pianoBus || masterOut);
+  // 건반 배치에 따른 자연스러운 스테레오 이미지: 저음은 왼쪽(-0.26), 고음은 오른쪽(+0.26)
+  let pan = null;
+  if (typeof a.createStereoPanner === 'function') {
+    try {
+      pan = a.createStereoPanner();
+      pan.pan.value = clamp(-0.26 + ((midi - 36) / 52) * 0.52, -0.26, 0.26);
+    } catch (e) { pan = null; }
+  }
+  src.connect(lp);
+  if (pan) { lp.connect(pan); pan.connect(g); } else { lp.connect(g); }
+  g.connect(pianoBus || masterOut);
   const bufDur = buf.duration / rate;
   const durSec = Math.max(0.18, (durBeats || 1) * beatSec() / state.speed);
   const releaseAt = hold ? Infinity : Math.min(t + durSec, t + bufDur - 0.05);
   if (!hold && releaseAt > t + 0.02) {
-    try { g.gain.setTargetAtTime(0.0001, releaseAt, 0.11); } catch (e) {}
+    try { g.gain.setTargetAtTime(0.0001, releaseAt, SAMPLE_REL_TAU); } catch (e) {}
   }
   const voice = {
     kind: 'sample', midi, t0: t, src, released: false,
     release(tc) {
       if (voice.released) return;
       voice.released = true;
-      const tau = Math.max(0.04, tc || 0.11);
+      const tau = Math.max(0.04, tc || SAMPLE_REL_TAU);
       const rt = Math.max(a.currentTime + 0.006, t + 0.12);
-      if (rt >= releaseAt - 0.005) return;   // 이미 자연 릴리즈 중이면 그대로 둔다
+      if (rt >= releaseAt - 0.005) {
+        // 이미 자연 릴리즈 중: 페이드가 끝나는 시점에 맞춰 정리 예약만 당긴다
+        try { src.stop(Math.min(rt + tau * 5.5 + 0.12, t + bufDur + 0.02)); } catch (e) {}
+        return;
+      }
       try {
         g.gain.cancelScheduledValues(rt);
         g.gain.setValueAtTime(amp, rt);
         g.gain.setTargetAtTime(0.0001, rt, tau);
       } catch (e) {}
-      try { src.stop(Math.min(rt + tau * 8 + 0.08, t + bufDur + 0.02)); } catch (e) {}
+      try { src.stop(Math.min(rt + tau * 5.5 + 0.12, t + bufDur + 0.02)); } catch (e) {}
     }
   };
   if (hold) setTimeout(() => voice.release(0.12), 14000);
-  else { try { src.stop(Math.min(t + bufDur, releaseAt + 1.25)); } catch (e) {} }
+  else { try { src.stop(Math.min(t + bufDur, releaseAt + SAMPLE_REL_TAU * 5.5 + 0.3)); } catch (e) {} }
   voices.add(voice);
   trimVoices(voice);
   src.onended = () => {
     voices.delete(voice);
-    try { src.disconnect(); lp.disconnect(); g.disconnect(); } catch (e) {}
+    try { src.disconnect(); lp.disconnect(); if (pan) pan.disconnect(); g.disconnect(); } catch (e) {}
   };
   src.start(t);
   return voice;
@@ -1651,9 +1682,53 @@ state.metroClock = 0;
 state.metroLast = -1;
 let guideMetroLast = -1;
 let lastChipBeat = -1;
+const guideVoices = new Set();
+
+function chordAtBeat(beat) {
+  for (let i = 0; i < SONG.chords.length; i++) {
+    const c = SONG.chords[i];
+    if (beat >= c[0] - 1e-6 && beat < c[0] + c[1] - 1e-6) return { start: c[0], end: c[0] + c[1], name: c[2] };
+  }
+  return null;
+}
+// 가이드 재생의 손별 강약: 오른손 멜로디 0.84~0.94, 왼손 근음 0.56 / 아르페지오 0.40~0.46
+function guideVelocity(n) {
+  if (n.h === 'r') {
+    const onInt = Math.abs(n.b - Math.round(n.b)) < 1e-6;
+    const downbeat = onInt && Math.round(n.b) % 4 === 0;
+    let v = 0.84;
+    if (n.soundDur >= 1) v += 0.06;
+    if (downbeat) v += 0.04;
+    if (n.midiOrig >= 79) v += 0.02;
+    return clamp(v, 0.84, 0.94);
+  }
+  let lowest = true;
+  for (let i = 0; i < notes.length; i++) {
+    const m = notes[i];
+    if (m === n || m.h !== 'l' || m.cont) continue;
+    if (Math.abs(m.b - n.b) < 1e-6 && m.midiOrig < n.midiOrig) { lowest = false; break; }
+  }
+  const ch = chordAtBeat(n.b);
+  if (ch && lowest && Math.abs(n.b - ch.start) < 1e-6) return 0.56;
+  return clamp(0.40 + ((n.midiOrig % 12) / 12) * 0.06, 0.40, 0.46);
+}
+// 서스테인 페달: 왼손 반주와 오른손 긴 음은 속한 코드가 끝날 때까지 여운을 남긴다
+function guideHoldBeats(n) {
+  let holdDur = n.soundDur;
+  if (n.h === 'l' || n.soundDur >= 1.5) {
+    const ch = chordAtBeat(n.b);
+    if (ch) holdDur = Math.max(n.soundDur, ch.end - n.b);
+  }
+  return holdDur;
+}
+function releaseGuideVoices(tc) {
+  for (const v of guideVoices) { try { v.release(tc || SAMPLE_REL_TAU); } catch (e) {} }
+  guideVoices.clear();
+}
 
 function startGuide() {
   initAudio(); if (ac && ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
+  releaseGuideVoices(0.2);
   if (state.completed) { state.completed = false; hideDone(); }
   let startBeat = steps[state.stepIndex] ? steps[state.stepIndex].b : 0;
   if (state.loop.on && (startBeat < state.loop.start - 1e-6 || startBeat >= state.loop.end - 1e-6)) startBeat = state.loop.start;
@@ -1680,6 +1755,7 @@ function startGuide() {
 function stopGuide(scrollBack) {
   if (!state.guidePlaying && playingSet.size === 0) { updateTransportUI(); return; }
   state.guidePlaying = false;
+  releaseGuideVoices(0.3);
   for (const i of playingSet) noteEls[i] && noteEls[i].classList.remove('playing');
   playingSet.clear();
   for (const el of keyEls.values()) el.classList.remove('playing');
@@ -1704,13 +1780,15 @@ function stopGuide(scrollBack) {
 }
 
 function guideFireNotes(from, to) {
+  for (const v of Array.from(guideVoices)) if (!voices.has(v)) guideVoices.delete(v);
   for (let i = 0; i < notes.length; i++) {
     if (firedSet.has(i)) continue;
     const n = notes[i];
     if (n.cont) continue;
     if (n.b > from - 1e-6 && n.b <= to + 1e-6) {
       firedSet.add(i);
-      playPiano(dispMidi(n), n.soundDur, n.h === 'r' ? 0.88 : 0.52);
+      const v = playPiano(dispMidi(n), guideHoldBeats(n), guideVelocity(n));
+      if (v) guideVoices.add(v);
     }
   }
 }
@@ -1784,6 +1862,7 @@ function guideTick(now, dt) {
 }
 function finishGuideAtEnd() {
   state.guidePlaying = false;
+  releaseGuideVoices(0.35);
   for (const i of playingSet) noteEls[i] && noteEls[i].classList.remove('playing');
   playingSet.clear();
   for (const el of keyEls.values()) el.classList.remove('playing');
@@ -2186,7 +2265,7 @@ function bindUI() {
   keySeg.addEventListener('click', ev => {
     const b = ev.target.closest('button[data-key]'); if (!b) return;
     const km = b.dataset.key; if (km === state.keyMode) return;
-    state.keyMode = km; savePref('key', km);
+    state.keyMode = km; savePref('key_v2', km);
     const curBeat = steps[state.stepIndex] ? steps[state.stepIndex].b : 0;
     const wasPlaying = state.guidePlaying;
     stopGuide(false);
@@ -2317,6 +2396,7 @@ window.__tp = {
   get noteEls() { return noteEls; }, get keyEls() { return keyEls; },
   get sheetWrap() { return sheetWrap; }, get cursorX() { return cursorX; },
   loadPianoSamples, releaseKey, playPianoSample, playPianoSynth, PIANO_SAMPLES,
+  chordAtBeat, guideVelocity, guideHoldBeats,
   get ac() { return ac; }, get reverbBus() { return pianoBus; }, get masterOut() { return masterOut; },
   get pianoBank() { return { loaded: pianoBank.loaded, failed: pianoBank.failed, ready: pianoBank.ready, done: pianoBank.done, error: pianoBank.error, midis: Array.from(pianoBank.buffers.keys()) }; },
   get voiceStats() { return voiceStats; }, get activeVoices() { return voices.size; }
