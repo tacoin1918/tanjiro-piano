@@ -71,10 +71,12 @@ button{font-family:inherit;color:inherit;}
 
 /* ---------- stage ---------- */
 #stage{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;}
-#sheetArea{position:relative;flex:1 1 auto;min-height:0;overflow:hidden;
+#sheetArea{position:relative;flex:1 1 auto;min-height:0;overflow:hidden;touch-action:none;
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;cursor:grab;
   background:
     radial-gradient(1200px 300px at 20% 0%, rgba(255,255,255,.55), transparent 60%),
     linear-gradient(#fcf8f0, #f8f2e5 65%, #f2ead9);}
+#sheetArea.dragging{cursor:grabbing;}
 #sheetWrap{position:absolute;inset:0;overflow:hidden;}
 #sheet{display:block;position:absolute;left:0;top:0;}
 #playhead{position:absolute;top:28px;bottom:4px;left:35%;width:0;pointer-events:none;z-index:2;opacity:.9;}
@@ -312,7 +314,7 @@ select.sel{height:36px;border-radius:10px;border:1px solid #d8cdba;background:#f
   </header>
 
   <main id="stage">
-    <section id="sheetArea" aria-label="악보 영역">
+    <section id="sheetArea" aria-label="악보 영역 — 좌우로 밀거나 눌러서 이동">
       <div id="sheetWrap"><svg id="sheet" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg></div>
       <div id="playhead" aria-hidden="true"><div class="line"></div><div class="tri"></div></div>
       <div class="sheet-top">
@@ -1218,6 +1220,102 @@ function scrollToBeat(beat, animate) {
   const from = sheetWrap.scrollLeft;
   if (Math.abs(from - target) < 1) { sheetWrap.scrollLeft = target; return; }
   scrollAnim = { from, to: target, t0: performance.now(), dur: 280 };
+}
+
+/* ---------- touch / mouse scrub on the sheet ---------- */
+// scrollLeft -> 그 위치에서 플레이헤드 아래에 오는 박자 (xOfBeat의 역함수)
+function rawBeatAtScroll(sl) {
+  if (!geo.bp) return 0;
+  return (sl + cursorX - xOfBeat(0)) / geo.bp;
+}
+function beatAtScroll(sl) {
+  return clamp(rawBeatAtScroll(sl), 0, TOTAL_BEATS);
+}
+function beatAtClientX(clientX) {
+  const rect = sheetArea.getBoundingClientRect();
+  const x = clientX - rect.left;
+  return clamp((sheetWrap.scrollLeft + x - xOfBeat(0)) / geo.bp, 0, TOTAL_BEATS);
+}
+function maxSheetScroll() { return Math.max(0, targetScrollForBeat(TOTAL_BEATS)); }
+const scrub = { active: false, pointerId: -1, startX: 0, startY: 0, startScroll: 0, startBeat: 0, moved: false, wasPlaying: false };
+let scrubRaf = 0, scrubBeatPending = -1;
+
+function scrubPreview(beat) {
+  scrubBeatPending = beat;
+  if (scrubRaf) return;
+  scrubRaf = requestAnimationFrame(() => {
+    scrubRaf = 0;
+    const b = scrubBeatPending; if (b < 0) return;
+    state.beatPos = b;
+    const i = firstStepAtOrAfter(b - 0.001);
+    if (i !== state.stepIndex) { state.stepIndex = i; state.heard.clear(); }
+    refreshHighlights();
+    updateChipsForBeat(b);
+  });
+}
+
+function onSheetPointerDown(ev) {
+  if (scrub.active) return;
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+  scrub.active = true; scrub.pointerId = ev.pointerId;
+  scrub.startX = ev.clientX; scrub.startY = ev.clientY;
+  scrub.startScroll = sheetWrap.scrollLeft;
+  scrub.startBeat = rawBeatAtScroll(scrub.startScroll);
+  scrub.lastBeat = undefined;
+  scrub.moved = false;
+  scrub.wasPlaying = state.guidePlaying;
+  scrollAnim = null;
+  if (state.guidePlaying) stopGuide(false);
+  try { sheetArea.setPointerCapture(ev.pointerId); } catch (e) {}
+  sheetArea.classList.add('dragging');
+  if (ev.cancelable) ev.preventDefault();
+}
+
+function onSheetPointerMove(ev) {
+  if (!scrub.active || ev.pointerId !== scrub.pointerId) return;
+  const dx = ev.clientX - scrub.startX;
+  const dy = ev.clientY - scrub.startY;
+  if (!scrub.moved) {
+    if (Math.hypot(dx, dy) < 8) return;
+    scrub.moved = true;
+  }
+  if (ev.cancelable) ev.preventDefault();
+  // 왼쪽으로 밀면(dx<0) 박자가 커지고, 오른쪽으로 밀면 작아진다.
+  const raw = scrub.startBeat - dx / geo.bp;
+  const beat = clamp(raw, 0, TOTAL_BEATS);
+  scrub.lastBeat = beat;
+  scrollAnim = null;
+  sheetWrap.scrollLeft = clamp(xOfBeat(raw) - cursorX, 0, maxSheetScroll());
+  scrubPreview(beat);
+}
+
+function onSheetPointerEnd(ev) {
+  if (!scrub.active || ev.pointerId !== scrub.pointerId) return;
+  const cancelled = ev.type === 'pointercancel';
+  const moved = scrub.moved;
+  const wasPlaying = scrub.wasPlaying;
+  const startScroll = scrub.startScroll;
+  scrub.active = false; scrub.pointerId = -1; scrub.moved = false;
+  sheetArea.classList.remove('dragging');
+  try { if (sheetArea.hasPointerCapture && sheetArea.hasPointerCapture(ev.pointerId)) sheetArea.releasePointerCapture(ev.pointerId); } catch (e) {}
+  if (scrubRaf) { cancelAnimationFrame(scrubRaf); scrubRaf = 0; }
+  scrubBeatPending = -1;
+  let targetBeat;
+  if (moved) targetBeat = (cancelled || scrub.lastBeat === undefined) ? beatAtScroll(startScroll) : scrub.lastBeat;
+  else if (!cancelled) targetBeat = beatAtClientX(ev.clientX);
+  else targetBeat = beatAtScroll(startScroll);
+  scrub.lastBeat = undefined;
+  jumpToBeat(targetBeat);
+  if (wasPlaying && !state.guidePlaying) startGuide();
+}
+
+function bindSheetScrub() {
+  sheetArea.addEventListener('pointerdown', onSheetPointerDown);
+  sheetArea.addEventListener('pointermove', onSheetPointerMove);
+  sheetArea.addEventListener('pointerup', onSheetPointerEnd);
+  sheetArea.addEventListener('pointercancel', onSheetPointerEnd);
+  sheetArea.addEventListener('contextmenu', ev => ev.preventDefault());
+  sheetArea.addEventListener('dragstart', ev => ev.preventDefault());
 }
 
 /* ---------- feedback ---------- */
@@ -2333,6 +2431,8 @@ function bindUI() {
     if (m !== undefined) { const k = keyEls.get(m); if (k) k.classList.remove('down'); releaseKey(m); }
   });
   window.addEventListener('blur', () => { for (const m of Array.from(keyVoices.keys())) releaseKey(m); });
+
+  bindSheetScrub();
 }
 
 /* =====================================================================
@@ -2392,7 +2492,8 @@ window.__tp = {
   SONG, notes, rests, steps: () => steps, state, geo: () => geo,
   Pitch, playPiano, startGuide, stopGuide, restartSong, jumpToBeat, setLoop, advanceStep, tryHit,
   renderSheet, buildKeyboard, layoutAndRender, updateTransportUI,
-  xOfBeat: (b) => xOfBeat(b), freqToMidi, spell, parsePitch, solOf, dispMidi,
+  xOfBeat: (b) => xOfBeat(b), beatAtScroll, beatAtClientX, freqToMidi, spell, parsePitch, solOf, dispMidi,
+  get scrub() { return scrub; },
   get noteEls() { return noteEls; }, get keyEls() { return keyEls; },
   get sheetWrap() { return sheetWrap; }, get cursorX() { return cursorX; },
   loadPianoSamples, releaseKey, playPianoSample, playPianoSynth, PIANO_SAMPLES,
